@@ -1,8 +1,9 @@
-# Paste-ready prompt — "Clips must render 1080×1920 over a blurred background with THE captions"
+# Paste-ready prompt — render 1080×1920 blurred-background clips with THE captions, then auto-share them
 
 Copy everything between the two `=== PROMPT ===` markers into your relocated
 project's agent. It is self-contained: exact numbers, exact filter graph, exact
-ASS values, and the acceptance checks. Nothing here references this machine.
+ASS values, the auto-publish queue, and the acceptance checks. Nothing here
+references this machine.
 
 === PROMPT ===
 
@@ -163,7 +164,171 @@ transcript and must be clip-relative.
   non-empty and starts with an `ftyp` box; never badge a link "ready" on an
   assumption.
 
-## 7. Verification — run these before saying it is done
+## 7. Auto-share to social media (publish each clip by itself)
+
+Goal: when a clip finishes rendering, it is **published automatically** to the
+platforms the user picked — no per-clip clicking. Four platforms: **YouTube
+Shorts, TikTok, Instagram Reels, X**. Build it as a durable queue that can
+never double-post and can never fail a render.
+
+### 7.1 What "auto" means
+
+Per batch (job) and per user, one of three modes:
+
+- `off` — nothing is posted; the manual "Post to…" button still works.
+- `review` (default) — clips are queued as `awaiting_review`; the dashboard
+  shows them with one "Publish all" / per-clip "Publish".
+- `auto` — each clip is published as soon as its render is `done` and its share
+  copy exists.
+
+Settings: platform list (any subset), privacy per platform, and a drip interval
+(`0` = immediately, else post clips N minutes apart, default `0`). These live on
+the job document (`autoShare`), so a batch carries its own policy and a retry
+does not lose it.
+
+### 7.2 Trigger, queue, state machine
+
+The render stage emits an event the moment ONE clip is finished — do not poll
+the filesystem and do not wait for the whole batch. A clip is eligible only when
+`renderState == "done"`, `videoPath` exists and the share copy exists.
+
+One row per `(clipId, platform)` in a durable table:
+
+```
+queued → uploading → posted
+   ↘ awaiting_review        (review mode: waiting for the user's Publish)
+        ↘ failed            (terminal, with the platform's own reason)
+        ↘ needs_reconnect   (terminal until the account is reconnected)
+        ↘ skipped           (not connected / not approved / no app)
+```
+
+Rules:
+
+- **Idempotent.** The primary key is `(clipId, platform)`. A job restart, a
+  re-render, a double tap or a retry re-reads the row and does nothing when it
+  is already `posted`. Never post a clip that is not `done`.
+- **One worker.** A single queue worker drains rows; at most one in-flight
+  upload per platform and 2 globally. Email/push are not needed — the clip card
+  is the status surface.
+- **Crash-safe.** Rows left in `uploading` at boot go back to `queued` with
+  `attempts += 1`. Rows already `posted` are never re-sent.
+- **Isolation.** A failure on one platform marks only that row; the render, the
+  other platforms and the rest of the batch are untouched.
+
+### 7.3 Text per post (the same copy everywhere, trimmed per platform)
+
+One line of copy + a blank line + the hashtag block, produced by ONE function
+used by "Copy caption", the manual post and auto-share:
+
+- copy line: single line, newlines collapsed to spaces, trimmed on a word
+  boundary at **150 chars**;
+- hashtags: **5–7** deduped tags, relevance first (`#shorts`, `#fyp`, `#viral`
+  only as filler when the model produced too few content tags);
+- YouTube: title = the clip's hook (≤ **100 chars**), description = copy +
+  hashtag block, plus `#Shorts` appended if absent;
+- X: total ≤ **280 chars** counting a link as **23**; trim the hashtag block
+  from the end first, never the copy line;
+- TikTok and Instagram: the same caption, ≤ **2200 chars**; hashtags belong in
+  the caption on both.
+
+Never post a placeholder. If the LLM produced no hook, use the transcript's
+first sentence.
+
+### 7.4 Media sent to each platform
+
+| Platform | File | Notes |
+|---|---|---|
+| YouTube | master `clip_<order>.mp4` (1080×1920) | `videos.insert` with `part=snippet,status`, `selfDeclaredMadeForKids=false`; Shorts if vertical and ≤ 3 min. Quota cost **1600 units**/upload (default 10 000/day ⇒ ~6/day). |
+| TikTok | share copy (720×1280) | Direct Post, `chunk_size = 4 MiB` appended in order, then poll the publish status. Unaudited clients are forced to **`SELF_ONLY`**; audited ones may use `PUBLIC_TO_FOLLOWERS`. |
+| Instagram | share copy, fetched from its **public HTTPS URL** | Reels container: create → upload/publish → poll `status_code` until `FINISHED` → publish the container id. Needs a public URL and App Review. |
+| X | share copy | `media/upload` (INIT/APPEND/FINALIZE, 4 MiB chunks) → create the post with `media_ids`; scopes `tweet.write media.write offline.access`. |
+
+Send the **share copy** wherever a platform accepts it: it is ≤ 3 MB, so it
+uploads in seconds on a phone-hotspot connection; YouTube gets the master because
+quality is what that platform rewards.
+
+### 7.5 Accounts, tokens, approvals
+
+- OAuth 2.0 authorization-code, **PKCE** for X and TikTok, `access_type=offline`
+  + `prompt=consent` for Google (otherwise no refresh token). Retain the PKCE
+  verifier and the CSRF state until the callback.
+- Refresh when the token expires within **120 s** of now, before the upload.
+  A `401`/revoked token ⇒ `needs_reconnect`, stop retrying that row, and the UI
+  says "Reconnect account" — never "try again" on something that cannot work.
+- Tokens live server-side per platform (`data/social/<platform>.json`, mode
+  `0600`), never in the browser, never in logs, never in a share URL.
+- Approval reality is part of the product, not an error message:
+  - YouTube: works now (API enabled in a Google Cloud project);
+  - X: needs a billing-enabled developer account;
+  - TikTok: works unaudited, but posts are private and capped at 5 users/24 h;
+  - Instagram: needs Meta App Review (`instagram_content_publish`), days–weeks.
+  A platform that is not ready is `skipped` with that exact reason and a docs
+  link; it never blocks the others.
+
+### 7.6 Retries, quotas, failure text
+
+- Retry only transport errors, timeouts and 5xx: **3 attempts**, 30 s → 2 min →
+  10 min backoff. A 4xx is final — surface the platform's own message.
+- Quota/rate-limit responses (YouTube quota exhausted, TikTok 5-user cap, a
+  429) park the row as `queued` with `holdsUntil`, and the card says "waiting
+  for platform quota until HH:MM" instead of failing.
+- Every stored row keeps: `platform`, `state`, `attempts`, `postedAt`,
+  `postId`, `postUrl`, `httpStatus`, `error` (≤ 300 chars, secrets redacted).
+
+### 7.7 API and environment
+
+```
+GET  /api/social/accounts                 → per-platform readiness + reason
+POST /api/social/{slug}/connect           → OAuth authorize URL
+GET  /api/social/{slug}/callback          → code exchange + redirect
+POST /api/social/{slug}/disconnect
+POST /api/clips/{clipId}/post             → {platform, caption?, title?, privacy?}
+POST /api/jobs/{jobId}/autoshare          → {mode, platforms[], privacy, dripMinutes}
+GET  /api/clips/{clipId}/posts            → rows above, for the clip card
+```
+
+Environment variables (presence only; the app must boot without them and simply
+report `needs_app`):
+
+```
+CLIPFORGE_PUBLIC_URL   # must be the real https origin: OAuth callbacks and the
+                       # Instagram container fetch both depend on it
+YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET
+X_CLIENT_ID / X_CLIENT_SECRET
+TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET
+META_APP_ID / META_APP_SECRET
+TIKTOK_APP_AUDITED=1   # set only after TikTok's Direct Post audit passes
+```
+
+Status codes the UI relies on: **409** not configured / needs review, **401**
+needs reconnect, **422** platform rejected the content, **429** rate limited,
+**200** posted (with the post URL).
+
+### 7.8 UI surface
+
+On each clip card: one badge per target platform — `queued`, `uploading`,
+`posted` (the badge links to the post), `failed` (hover: the platform's reason),
+`skipped` (the approval gate), `needs_reconnect`. On the batch header: the
+auto-share mode, the platform toggles, and `posted x/y`. No modal, no blocking
+dialog, and nothing that hides the download/share-sheet path.
+
+### 7.9 Tests for this part
+
+Mock every platform's HTTP; assert:
+
+1. a `done` clip with `auto` mode creates exactly one row per platform, and a
+   second trigger creates none (idempotency);
+2. a `failed` render never produces a row;
+3. a 500 retries 3× with backoff, a 422 does not retry;
+4. a 401 refreshes once, then goes `needs_reconnect`;
+5. X text is ≤ 280 with the link counted as 23 and hashtags trimmed first;
+6. TikTok is forced to `SELF_ONLY` when `TIKTOK_APP_AUDITED` is unset;
+7. Instagram polls until `FINISHED` and posts the container id;
+8. killing and restarting the worker resumes `uploading` rows without a
+   duplicate post;
+9. a missing client id yields `skipped` + docs link, not an exception.
+
+## 8. Verification — run these before saying it is done
 
 1. **Golden frame test** (mirror `tests/test_locked_render.py`): render a 20 s
    16:9 sample clip, extract frames at 3 s / 10 s / 17 s, and assert
@@ -185,7 +350,7 @@ transcript and must be clip-relative.
 Report the actual command output for each check. If a frame check fails, fix
 the graph rather than loosening the assertion.
 
-## 8. Absolutely do not
+## 9. Absolutely do not
 
 - Do not add more caption styles, presets, karaoke, pop, boxes or lower-thirds.
 - Do not crop the speaker to fill the frame on this look.
@@ -193,6 +358,8 @@ the graph rather than loosening the assertion.
 - Do not place captions in the blur band below the video.
 - Do not change the font, outline, pitch, colour cycle or word counts.
 - Do not claim it renders correctly without the frame checks above.
+- Do not auto-post from a clip that is not `done`, and never post twice.
+- Do not let a social failure change a job's status or delete a clip.
 
 === END PROMPT ===
 
@@ -200,7 +367,14 @@ the graph rather than loosening the assertion.
 
 ## Note for you (not part of the prompt)
 
-Two things in the prompt differ from **this** checkout on purpose:
+**Auto-share is specified, not described.** This checkout has manual
+"Post to…" connectors only (`app/social/`: OAuth + upload adapters for
+YouTube/X/TikTok/Instagram, tokens in `data/social/`, approval gates in
+`APPROVAL_NOTES`) and no queue, scheduler or per-clip post record. So §7 tells
+the destination to build the missing half — durable rows, the state machine,
+auto mode, retries and the UI badges — on top of those adapters.
+
+Two things in the render section differ from **this** checkout on purpose:
 
 1. **Blur for every clip.** This app chooses per shot: `FIT` (whole frame over
    a blurred copy) when no face is detected, `FILL` (tight 9:16 crop) when one
