@@ -2520,6 +2520,25 @@ class Pipeline:
         )
         return fallback, "fallback: first sentence"
 
+    def _clip_post_copy(
+        self, cut: dict[str, Any], cues: list[dict[str, Any]]
+    ) -> tuple[str, list[str]]:
+        """The post caption for ONE clip: one line of copy + earned hashtags.
+
+        The detection pass usually supplies both. When it did not (a heuristic
+        batch, or a model that omitted the fields) the shortfall is filled from
+        this clip's own burned caption text, so "Copy caption" can never hand
+        back nothing but #fyp #viral.
+        """
+        from app.caption_format import finalize_clip_caption  # noqa: PLC0415
+
+        text = " ".join(str(c.get("text") or "") for c in cues)
+        return finalize_clip_caption(
+            cut.get("hook_text") or cut.get("hookText") or "",
+            cut.get("hashtags") or [],
+            text,
+        )
+
     # ------------------------------------------------------------------
     # stage 6: export (encode + package)
     # ------------------------------------------------------------------
@@ -2694,6 +2713,7 @@ class Pipeline:
                     ):
                         cut["title"] = prior_title
                     clip_title, title_source = self._clip_title(job, cut, clip_cues)
+                    clip_hook, clip_tags = self._clip_post_copy(cut, clip_cues)
                     # Presigned URLs are minted PER CLIP and expire in 15
                     # minutes: one long-lived URL would start returning 403 in
                     # the middle of a batch. The clip is seeked by byte range,
@@ -2940,6 +2960,8 @@ class Pipeline:
                         "emojiTags": emoji_track.get("tags") or [],
                         "title": clip_title,
                         "titleSource": title_source,
+                        "hookText": clip_hook,
+                        "hashtags": clip_tags,
                         "renderMs": meta.get("renderMs"),
                         "encoder": meta.get("encoder"),
                         "encoderLabel": meta.get("encoderLabel"),
@@ -2983,6 +3005,8 @@ class Pipeline:
                         "mediaError": f"thumbnail check failed: {thumb_exc}"[:500],
                         "title": clip_title,
                         "titleSource": title_source,
+                        "hookText": clip_hook,
+                        "hashtags": clip_tags,
                         "renderMs": meta.get("renderMs"),
                         "encoder": meta.get("encoder"),
                         "encoderLabel": meta.get("encoderLabel"),

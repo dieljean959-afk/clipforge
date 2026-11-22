@@ -1881,6 +1881,18 @@ def heuristic_candidates(
         # request on a 5-minute source could only ever yield 7.
         if any(abs(start - p["start"]) < length for p in picked):
             continue
+        # A heuristic pick still ships a usable caption block. Without this the
+        # candidate carried `hashtags: []`, so every post caption fell back to
+        # nothing but discovery filler (#fyp #foryou #viral) on a batch the
+        # model never titled. The tags are mined from the words inside THIS
+        # window, so they describe the clip rather than the source video.
+        span_words = " ".join(
+            str(w.get("word") or "")
+            for w in words
+            if float(w.get("start") or 0.0) >= start
+            and float(w.get("end") or 0.0) <= end
+        )
+        _, span_tags = finalize_clip_caption("", [], span_words)
         picked.append({
             "start": round(start, 2),
             "end": round(end, 2),
@@ -1890,16 +1902,37 @@ def heuristic_candidates(
             "score": round(min(59.0, 45.0 + score * 3.0), 1),
             "title": "Best moment",
             "hook_text": "",
-            "hashtags": [],
-            "quote": "",
+            "hashtags": span_tags,
+            "quote": span_words[:300],
+            "transcript": span_words[:300],
             "detection_source": "transcript_heuristic",
         })
     picked.sort(key=lambda c: c["start"])
     return picked
 
 
-def _title_from_reply(raw: str) -> str | None:
-    """Pull the hook title out of a model reply (JSON or bare line)."""
+#: Words a hook title never ends on. A reply cut mid-thought looks exactly
+#: like this, and a title bar reading "we've the cinematic on train. It's" is
+#: worse than the transcript's first sentence.
+_TITLE_DANGLERS = frozenset(
+    """
+    a an the and or but nor so yet to of in on at by for with from into over
+    under is are was were be been am do does did has have had it its it's that
+    this these those i you we they he she my your our their his her as if
+    than then because while when where which who whom whose not no
+    """.split()
+)
+
+
+def _title_from_reply(raw: str, transcript: str = "") -> str | None:
+    """Pull the hook title out of a model reply (JSON or bare line).
+
+    A model that answers with a transcript fragment instead of a title is
+    common on cheap hosted models, and the old code accepted any string, so
+    clip titles came out as mid-sentence debris. Anything that reads like
+    spoken words rather than a title is rejected here, which lets the caller
+    retry and then fall back to the transcript's first sentence.
+    """
     text = (raw or "").strip()
     if not text:
         return None
@@ -1916,8 +1949,21 @@ def _title_from_reply(raw: str) -> str | None:
     text = " ".join(text.strip().strip('"\'').split())
     if not text:
         return None
-    # A title, not a paragraph: keep it to one short line.
-    return text[:90].strip() or None
+    # A title, not a paragraph.
+    words = text.split()
+    if len(words) > 14 or len(text) > 90:
+        return None
+    # A transcript echo: the reply repeated what was said instead of naming it.
+    echo = (transcript or "").lower()
+    if len(words) >= 5 and echo and text.lower() in echo:
+        return None
+    # Starts like speech ("we've got...", "and then...") rather than a title.
+    if text[0].islower():
+        return None
+    # Ends mid-thought: the reply was truncated or the model just kept talking.
+    if words[-1].lower().strip(".,!?…") in _TITLE_DANGLERS:
+        return None
+    return text
 
 
 def clip_hook_title(
@@ -1953,7 +1999,7 @@ def clip_hook_title(
         except Exception as exc:  # noqa: BLE001 - any failure means "no LLM title"
             logger.warning(f"[llm] hook title attempt {attempt + 1} failed: {exc}")
             continue
-        title = _title_from_reply(raw)
+        title = _title_from_reply(raw, transcript)
         if title:
             return title
         logger.warning(f"[llm] hook title attempt {attempt + 1} returned no title")

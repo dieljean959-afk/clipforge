@@ -128,6 +128,8 @@ _STOPWORDS = frozenset(
     than that the their them then there these they thing things think this
     those though to too up us use used using very was way we well were what
     when where which who why will with would you your youre
+    might could should must yeah yep nope hey guys guy looks looked look real
+    meant wanna gonna kinda sorta anymore anyway
     """.split()
 )
 
@@ -158,7 +160,9 @@ def suggest_content_tags(
 
     counts: dict[str, int] = {}
     for word in words:
-        if len(word) < 4 or word in _STOPWORDS:
+        # A contraction ("don't", "there's") is not a tag: no platform accepts
+        # the apostrophe, and #dont says nothing about the clip.
+        if len(word) < 4 or word in _STOPWORDS or "'" in word or "’" in word:
             continue
         counts[word] = counts.get(word, 0) + 1
 
@@ -166,7 +170,19 @@ def suggest_content_tags(
         ((w, n) for w, n in counts.items() if n >= min_count),
         key=lambda item: (-item[1], -len(item[0]), item[0]),
     )
-    return [f"#{w}" for w, _ in ranked[:limit]]
+    tags = [f"#{w}" for w, _ in ranked[:limit]]
+    if len(tags) >= 2:
+        return tags
+    # A 30 s clip says most of its words once, so the "appears twice" bar can
+    # leave a real clip with nothing but #fyp #foryou #viral. Distinctive
+    # single-use words (6+ characters) are still about this clip specifically,
+    # which is the bar that matters -- not repetition.
+    long_once = [
+        w for w, n in counts.items() if n == 1 and len(w) >= 6 and f"#{w}" not in tags
+    ]
+    long_once.sort(key=lambda w: (-len(w), w))
+    tags.extend(f"#{w}" for w in long_once[: max(0, limit - len(tags))])
+    return tags[:limit]
 
 
 def finalize_clip_caption(
