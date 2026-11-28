@@ -120,6 +120,11 @@ Button label by state:
 - file ready → "Share"
 - link ready, no file → "Share link"
 
+(The code already shipped: ShareButton.tsx on the card, PostMenu.tsx for the
+"Post to..." sheet, share-intents.ts for the platform intent URLs, the
+clip-share-cache.ts prefetch + canShareFile logic, and the backend endpoints in
+app/main.py / app/sharelink.py / app/share_video.py.)
+
 ## 4. What happens when the user taps Share
 
 The tap must be instant: no network wait inside the click. The code does this:
@@ -263,6 +268,12 @@ Rules:
 9. Confirm the OAuth connectors show real readiness per platform (YouTube now,
    X billing, TikTok private-until-audited, Instagram App Review) and the docs
    links, and that a not-connected platform does NOT block the others.
+
+(The code already shipped: ShareButton.tsx on the card, PostMenu.tsx for the
+"Post to..." sheet, share-intents.ts for the platform intent URLs, the
+clip-share-cache.ts prefetch + canShareFile logic, and the backend endpoints in
+app/main.py / app/sharelink.py / app/share_video.py. The test suite that nails
+the contract is tools/share_public_test.py and tools/share_intents_test.py.)
 
 ## 9. Do not
 
